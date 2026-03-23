@@ -9,6 +9,9 @@ import time
 import logging
 import secrets
 import string
+import base64
+import urllib.parse
+import html
 from typing import Optional, Dict, Any, Tuple, Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -133,6 +136,9 @@ class RegistrationEngine:
         self.logs: list = []
         self._otp_sent_at: Optional[float] = None  # OTP 发送时间戳
         self._is_existing_account: bool = False  # 是否为已注册账号（用于自动登录）
+        self._post_create_page_type: str = ""
+        self._post_create_continue_url: str = ""
+        self.device_id: Optional[str] = None
 
     def _log(self, message: str, level: str = "info"):
         """记录日志"""
@@ -223,6 +229,7 @@ class RegistrationEngine:
                 timeout=15
             )
             did = self.session.cookies.get("oai-did")
+            self.device_id = did
             self._log(f"Device ID: {did}")
             return did
 
@@ -230,10 +237,14 @@ class RegistrationEngine:
             self._log(f"获取 Device ID 失败: {e}", "error")
             return None
 
-    def _check_sentinel(self, did: str) -> Optional[str]:
-        """检查 Sentinel 拦截"""
+    def _build_sentinel_header(self, did: str, flow: str = "authorize_continue") -> Optional[str]:
+        """构建 Sentinel 请求头"""
         try:
-            sen_req_body = f'{{"p":"","id":"{did}","flow":"authorize_continue"}}'
+            sen_req_body = json.dumps({
+                "p": "",
+                "id": did,
+                "flow": flow,
+            }, separators=(",", ":"))
 
             response = self.http_client.post(
                 OPENAI_API_ENDPOINTS["sentinel"],
@@ -247,15 +258,30 @@ class RegistrationEngine:
 
             if response.status_code == 200:
                 sen_token = response.json().get("token")
-                self._log(f"Sentinel token 获取成功")
-                return sen_token
+                if not sen_token:
+                    self._log(f"Sentinel token 响应为空，flow={flow}", "warning")
+                    return None
+
+                sentinel_header = json.dumps({
+                    "p": "",
+                    "t": "",
+                    "c": sen_token,
+                    "id": did,
+                    "flow": flow,
+                }, separators=(",", ":"))
+                self._log(f"Sentinel token 获取成功，flow={flow}")
+                return sentinel_header
             else:
-                self._log(f"Sentinel 检查失败: {response.status_code}", "warning")
+                self._log(f"Sentinel 检查失败: {response.status_code}, flow={flow}", "warning")
                 return None
 
         except Exception as e:
-            self._log(f"Sentinel 检查异常: {e}", "warning")
+            self._log(f"Sentinel 检查异常: {e}, flow={flow}", "warning")
             return None
+
+    def _check_sentinel(self, did: str) -> Optional[str]:
+        """检查 Sentinel 拦截"""
+        return self._build_sentinel_header(did, "authorize_continue")
 
     def _submit_signup_form(self, did: str, sen_token: Optional[str]) -> SignupFormResult:
         """
@@ -274,8 +300,7 @@ class RegistrationEngine:
             }
 
             if sen_token:
-                sentinel = f'{{"p": "", "t": "", "c": "{sen_token}", "id": "{did}", "flow": "authorize_continue"}}'
-                headers["openai-sentinel-token"] = sentinel
+                headers["openai-sentinel-token"] = sen_token
 
             response = self.session.post(
                 OPENAI_API_ENDPOINTS["signup"],
@@ -468,13 +493,22 @@ class RegistrationEngine:
             self._log(f"生成用户信息: {user_info['name']}, 生日: {user_info['birthdate']}")
             create_account_body = json.dumps(user_info)
 
+            headers = {
+                "referer": "https://auth.openai.com/about-you",
+                "accept": "application/json",
+                "content-type": "application/json",
+            }
+
+            if self.device_id:
+                create_account_sentinel = self._build_sentinel_header(self.device_id, "create_account")
+                if create_account_sentinel:
+                    headers["openai-sentinel-token"] = create_account_sentinel
+                else:
+                    self._log("create_account 未获取到 Sentinel token，继续尝试请求", "warning")
+
             response = self.session.post(
                 OPENAI_API_ENDPOINTS["create_account"],
-                headers={
-                    "referer": "https://auth.openai.com/about-you",
-                    "accept": "application/json",
-                    "content-type": "application/json",
-                },
+                headers=headers,
                 data=create_account_body,
             )
 
@@ -484,52 +518,195 @@ class RegistrationEngine:
                 self._log(f"账户创建失败: {response.text[:200]}", "warning")
                 return False
 
+            try:
+                response_data = response.json()
+                page_type = str((response_data.get("page") or {}).get("type") or "").strip()
+                self._post_create_page_type = page_type
+                if page_type:
+                    self._log(f"创建账户响应页面类型: {page_type}")
+
+                continue_url = str(response_data.get("continue_url") or response_data.get("redirect_url") or "").strip()
+                self._post_create_continue_url = continue_url
+                if continue_url:
+                    self._log(f"创建账户响应继续 URL: {continue_url[:120]}...", "warning")
+
+                if page_type == "add_phone":
+                    self._log("当前账号被要求补充手机号验证，无法继续 OAuth 授权", "error")
+                    return False
+            except Exception:
+                pass
+
+            session_cookie = self.session.cookies.get("__Secure-next-auth.session-token")
+            auth_session_cookie = self.session.cookies.get("oai-client-auth-session")
+            state_cookies = []
+            for cookie in self.session.cookies.jar:
+                name = getattr(cookie, "name", "")
+                if any(key in name.lower() for key in ("auth", "session", "token", "csrf")):
+                    state_cookies.append(name)
+
+            self._log(
+                f"当前关键 Cookie: session_token={'有' if session_cookie else '无'}, "
+                f"auth_session={'有' if auth_session_cookie else '无'}, "
+                f"cookies={','.join(sorted(set(state_cookies)))[:200]}",
+                "warning",
+            )
+
             return True
 
         except Exception as e:
             self._log(f"创建账户失败: {e}", "error")
             return False
 
+    def _decode_base64_json(self, raw: str) -> Optional[Dict[str, Any]]:
+        """解码 Base64 JSON 数据"""
+        value = (raw or "").strip()
+        if not value:
+            return None
+
+        try:
+            pad = "=" * ((4 - (len(value) % 4)) % 4)
+            decoded = base64.urlsafe_b64decode((value + pad).encode("ascii"))
+            return json.loads(decoded.decode("utf-8"))
+        except Exception:
+            return None
+
+    def _extract_workspace_id_from_data(self, data: Any) -> Optional[str]:
+        """从任意响应数据中提取 Workspace ID"""
+        if isinstance(data, dict):
+            workspaces = data.get("workspaces")
+            if isinstance(workspaces, list):
+                for workspace in workspaces:
+                    if not isinstance(workspace, dict):
+                        continue
+                    workspace_id = str(
+                        workspace.get("id")
+                        or workspace.get("workspace_id")
+                        or workspace.get("workspaceId")
+                        or ""
+                    ).strip()
+                    if workspace_id:
+                        return workspace_id
+
+            for key in ("workspace", "current_workspace", "currentWorkspace", "default_workspace"):
+                workspace = data.get(key)
+                if isinstance(workspace, dict):
+                    workspace_id = str(
+                        workspace.get("id")
+                        or workspace.get("workspace_id")
+                        or workspace.get("workspaceId")
+                        or ""
+                    ).strip()
+                    if workspace_id:
+                        return workspace_id
+
+            for value in data.values():
+                workspace_id = self._extract_workspace_id_from_data(value)
+                if workspace_id:
+                    return workspace_id
+
+        if isinstance(data, list):
+            for item in data:
+                workspace_id = self._extract_workspace_id_from_data(item)
+                if workspace_id:
+                    return workspace_id
+
+        return None
+
+    def _get_workspace_id_from_auth_cookie(self) -> Optional[str]:
+        """从授权 Cookie 中提取 Workspace ID"""
+        cookie_names = [
+            "oai-client-auth-session",
+            "oai-client-auth",
+        ]
+
+        for cookie_name in cookie_names:
+            auth_cookie = self.session.cookies.get(cookie_name)
+            if not auth_cookie:
+                continue
+
+            raw_cookie = urllib.parse.unquote(auth_cookie)
+            candidates = [raw_cookie]
+
+            segments = raw_cookie.split(".")
+            if len(segments) >= 2:
+                candidates.extend([segments[1], segments[0]])
+            else:
+                candidates.extend(segments)
+
+            for candidate in candidates:
+                parsed = None
+
+                if candidate.startswith("{") and candidate.endswith("}"):
+                    try:
+                        parsed = json.loads(candidate)
+                    except Exception:
+                        parsed = None
+                else:
+                    parsed = self._decode_base64_json(candidate)
+
+                workspace_id = self._extract_workspace_id_from_data(parsed)
+                if workspace_id:
+                    self._log(f"通过 Cookie {cookie_name} 获取 Workspace ID: {workspace_id}")
+                    return workspace_id
+
+            self._log(f"Cookie {cookie_name} 存在，但未解析出 Workspace ID", "warning")
+
+        return None
+
+    def _get_workspace_id_from_session_api(self) -> Optional[str]:
+        """从 Session 接口提取 Workspace ID"""
+        session_urls = [
+            "https://chatgpt.com/api/auth/session",
+            "https://chat.openai.com/api/auth/session",
+        ]
+
+        for session_url in session_urls:
+            try:
+                response = self.session.get(
+                    session_url,
+                    headers={
+                        "accept": "application/json",
+                        "referer": "https://chatgpt.com/",
+                    },
+                    timeout=15,
+                )
+            except Exception as e:
+                self._log(f"请求 Session 接口失败: {session_url}, {e}", "warning")
+                continue
+
+            if response.status_code != 200:
+                self._log(f"Session 接口返回异常: {session_url}, HTTP {response.status_code}", "warning")
+                continue
+
+            try:
+                session_data = response.json()
+            except Exception as e:
+                self._log(f"解析 Session 响应失败: {session_url}, {e}", "warning")
+                continue
+
+            workspace_id = self._extract_workspace_id_from_data(session_data)
+            if workspace_id:
+                self._log(f"通过 Session 接口获取 Workspace ID: {workspace_id}")
+                return workspace_id
+
+            self._log(f"Session 接口未返回 Workspace ID: {session_url}", "warning")
+
+        return None
+
     def _get_workspace_id(self) -> Optional[str]:
         """获取 Workspace ID"""
         try:
-            auth_cookie = self.session.cookies.get("oai-client-auth-session")
-            if not auth_cookie:
-                self._log("未能获取到授权 Cookie", "error")
-                return None
-
-            # 解码 JWT
-            import base64
-            import json as json_module
-
-            try:
-                segments = auth_cookie.split(".")
-                if len(segments) < 1:
-                    self._log("授权 Cookie 格式错误", "error")
-                    return None
-
-                # 解码第一个 segment
-                payload = segments[0]
-                pad = "=" * ((4 - (len(payload) % 4)) % 4)
-                decoded = base64.urlsafe_b64decode((payload + pad).encode("ascii"))
-                auth_json = json_module.loads(decoded.decode("utf-8"))
-
-                workspaces = auth_json.get("workspaces") or []
-                if not workspaces:
-                    self._log("授权 Cookie 里没有 workspace 信息", "error")
-                    return None
-
-                workspace_id = str((workspaces[0] or {}).get("id") or "").strip()
-                if not workspace_id:
-                    self._log("无法解析 workspace_id", "error")
-                    return None
-
-                self._log(f"Workspace ID: {workspace_id}")
+            workspace_id = self._get_workspace_id_from_auth_cookie()
+            if workspace_id:
                 return workspace_id
 
-            except Exception as e:
-                self._log(f"解析授权 Cookie 失败: {e}", "error")
-                return None
+            self._log("授权 Cookie 中未找到 Workspace ID，尝试从 Session 接口获取", "warning")
+            workspace_id = self._get_workspace_id_from_session_api()
+            if workspace_id:
+                return workspace_id
+
+            self._log("授权 Cookie 和 Session 接口都没有返回 Workspace ID", "error")
+            return None
 
         except Exception as e:
             self._log(f"获取 Workspace ID 失败: {e}", "error")
@@ -566,6 +743,179 @@ class RegistrationEngine:
             self._log(f"选择 Workspace 失败: {e}", "error")
             return None
 
+    def _try_find_callback_url_without_workspace(self) -> Optional[str]:
+        """在没有 Workspace ID 时直接尝试继续 OAuth 流程"""
+        candidate_urls = []
+
+        if self.oauth_start and self.oauth_start.auth_url:
+            candidate_urls.append(self.oauth_start.auth_url)
+
+        candidate_urls.extend([
+            "https://auth.openai.com/sign-in-with-chatgpt/codex/consent",
+            "https://auth.openai.com/sign-in-with-chatgpt/consent",
+        ])
+
+        seen = set()
+        for candidate_url in candidate_urls:
+            if not candidate_url or candidate_url in seen:
+                continue
+            seen.add(candidate_url)
+
+            self._log(f"尝试绕过 Workspace 直接继续 OAuth: {candidate_url[:100]}...", "warning")
+            callback_url = self._follow_redirects(candidate_url)
+            if callback_url:
+                self._log("已绕过 Workspace 选择，直接获取到 OAuth 回调 URL", "warning")
+                return callback_url
+
+        return None
+
+    def _extract_callback_url_from_html(self, html_text: str, base_url: str) -> Optional[str]:
+        """从 HTML 内容中提取 OAuth 回调 URL"""
+        content = html.unescape(html_text or "")
+        if not content:
+            return None
+
+        callback_patterns = [
+            r'https?://localhost:1455/auth/callback[^"\'<\s]+',
+            r'http://localhost/[^"\'<\s]*code=[^"\'<\s]+',
+            r'https?://[^"\'<\s]+code=[^"\'<\s]+state=[^"\'<\s]+',
+            r'(?:(?:href|action)\s*=\s*["\'])([^"\']*code=[^"\']*state=[^"\']*)(?:["\'])',
+            r'window\.location(?:\.href)?\s*=\s*["\']([^"\']*code=[^"\']*state=[^"\']*)["\']',
+            r'location\.replace\(\s*["\']([^"\']*code=[^"\']*state=[^"\']*)["\']\s*\)',
+        ]
+
+        for pattern in callback_patterns:
+            match = re.search(pattern, content, re.IGNORECASE)
+            if not match:
+                continue
+
+            candidate = match.group(1) if match.lastindex else match.group(0)
+            candidate = urllib.parse.urljoin(base_url, candidate)
+            if "code=" in candidate and "state=" in candidate:
+                return candidate
+
+        return None
+
+    def _extract_continue_url_from_html(self, html_text: str, base_url: str) -> Optional[str]:
+        """从 HTML 内容中提取继续授权的 URL"""
+        content = html.unescape(html_text or "")
+        if not content:
+            return None
+
+        continue_patterns = [
+            r'(?:(?:href|action)\s*=\s*["\'])([^"\']*(?:continue|consent|authorize|callback|oauth)[^"\']*)(?:["\'])',
+            r'window\.location(?:\.href)?\s*=\s*["\']([^"\']*(?:continue|consent|authorize|callback|oauth)[^"\']*)["\']',
+            r'location\.replace\(\s*["\']([^"\']*(?:continue|consent|authorize|callback|oauth)[^"\']*)["\']\s*\)',
+            r'"continue_url"\s*:\s*"([^"]+)"',
+            r'"url"\s*:\s*"([^"]*(?:continue|consent|authorize|callback|oauth)[^"]*)"',
+        ]
+
+        for pattern in continue_patterns:
+            for match in re.finditer(pattern, content, re.IGNORECASE):
+                candidate = match.group(1) if match.lastindex else match.group(0)
+                candidate = html.unescape(candidate).replace("\\u002F", "/").replace("\\/", "/")
+                candidate = urllib.parse.urljoin(base_url, candidate)
+                if candidate.startswith("http"):
+                    return candidate
+
+        return None
+
+    def _extract_hidden_form_request(self, html_text: str, base_url: str) -> Optional[Tuple[str, Dict[str, str]]]:
+        """提取 HTML 中的隐藏表单提交信息"""
+        content = html_text or ""
+        form_match = re.search(
+            r"<form[^>]*action=[\"']([^\"']+)[\"'][^>]*method=[\"']?post[\"']?[^>]*>(.*?)</form>",
+            content,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if not form_match:
+            form_match = re.search(
+                r"<form[^>]*method=[\"']?post[\"']?[^>]*action=[\"']([^\"']+)[\"'][^>]*>(.*?)</form>",
+                content,
+                re.IGNORECASE | re.DOTALL,
+            )
+        if not form_match:
+            return None
+
+        action = urllib.parse.urljoin(base_url, html.unescape(form_match.group(1)))
+        form_body = form_match.group(2)
+        inputs = re.findall(
+            r"<input[^>]*type=[\"']hidden[\"'][^>]*name=[\"']([^\"']+)[\"'][^>]*value=[\"']([^\"']*)[\"'][^>]*>",
+            form_body,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if not inputs:
+            inputs = re.findall(
+                r"<input[^>]*name=[\"']([^\"']+)[\"'][^>]*value=[\"']([^\"']*)[\"'][^>]*type=[\"']hidden[\"'][^>]*>",
+                form_body,
+                re.IGNORECASE | re.DOTALL,
+            )
+
+        data = {html.unescape(name): html.unescape(value) for name, value in inputs}
+        return action, data
+
+    def _submit_hidden_form(self, action_url: str, form_data: Dict[str, str]) -> Optional[str]:
+        """提交隐藏表单并继续跟随重定向"""
+        try:
+            self._log(f"检测到隐藏表单，准备提交: {action_url[:100]}...", "warning")
+            response = self.session.post(
+                action_url,
+                headers={
+                    "content-type": "application/x-www-form-urlencoded",
+                    "referer": action_url,
+                },
+                data=form_data,
+                allow_redirects=False,
+                timeout=15,
+            )
+
+            location = response.headers.get("Location") or ""
+            if location:
+                next_url = urllib.parse.urljoin(action_url, location)
+                self._log(f"隐藏表单提交后跳转到: {next_url[:100]}...", "warning")
+                return self._follow_redirects(next_url)
+
+            callback_url = self._extract_callback_url_from_html(response.text, action_url)
+            if callback_url:
+                self._log(f"隐藏表单响应中提取到回调 URL: {callback_url[:100]}...", "warning")
+                return callback_url
+
+            continue_url = self._extract_continue_url_from_html(response.text, action_url)
+            if continue_url and continue_url != action_url:
+                self._log(f"隐藏表单响应中提取到继续 URL: {continue_url[:100]}...", "warning")
+                return self._follow_redirects(continue_url)
+
+            return None
+        except Exception as e:
+            self._log(f"提交隐藏表单失败: {e}", "warning")
+            return None
+
+    def _log_oauth_page_debug(self, response: Any, current_url: str):
+        """记录 OAuth 页面调试信息"""
+        try:
+            body = response.text or ""
+            title_match = re.search(r"<title[^>]*>(.*?)</title>", body, re.IGNORECASE | re.DOTALL)
+            title = re.sub(r"\s+", " ", title_match.group(1)).strip() if title_match else ""
+
+            snippet = re.sub(r"\s+", " ", body[:500]).strip()
+            final_url = getattr(response, "url", "") or current_url
+
+            if title:
+                self._log(f"OAuth 页面标题: {title}", "warning")
+            self._log(f"OAuth 页面 URL: {str(final_url)[:120]}", "warning")
+            if snippet:
+                self._log(f"OAuth 页面片段: {snippet[:200]}", "warning")
+
+            form_match = re.search(r"<form[^>]*action=[\"']([^\"']+)[\"']", body, re.IGNORECASE)
+            if form_match:
+                self._log(f"OAuth 页面表单 action: {form_match.group(1)[:120]}", "warning")
+
+            continue_url = self._extract_continue_url_from_html(body, current_url)
+            if continue_url:
+                self._log(f"OAuth 页面继续 URL: {continue_url[:120]}", "warning")
+        except Exception as e:
+            self._log(f"记录 OAuth 页面调试信息失败: {e}", "warning")
+
     def _follow_redirects(self, start_url: str) -> Optional[str]:
         """跟随重定向链，寻找回调 URL"""
         try:
@@ -585,6 +935,24 @@ class RegistrationEngine:
 
                 # 如果不是重定向状态码，停止
                 if response.status_code not in [301, 302, 303, 307, 308]:
+                    callback_url = self._extract_callback_url_from_html(response.text, current_url)
+                    if callback_url:
+                        self._log(f"从 HTML 页面提取到回调 URL: {callback_url[:100]}...")
+                        return callback_url
+
+                    hidden_form = self._extract_hidden_form_request(response.text, current_url)
+                    if hidden_form:
+                        form_action, form_data = hidden_form
+                        callback_url = self._submit_hidden_form(form_action, form_data)
+                        if callback_url:
+                            return callback_url
+
+                    continue_url = self._extract_continue_url_from_html(response.text, current_url)
+                    if continue_url and continue_url != current_url:
+                        self._log(f"从 HTML 页面提取到继续 URL: {continue_url[:100]}...", "warning")
+                        return self._follow_redirects(continue_url)
+
+                    self._log_oauth_page_debug(response, current_url)
                     self._log(f"非重定向状态码: {response.status_code}")
                     break
 
@@ -742,30 +1110,37 @@ class RegistrationEngine:
             else:
                 self._log("12. 创建用户账户...")
                 if not self._create_user_account():
-                    result.error_message = "创建用户账户失败"
+                    if self._post_create_page_type == "add_phone":
+                        result.error_message = "OpenAI 要求手机号验证，注册流程被拦截"
+                    else:
+                        result.error_message = "创建用户账户失败"
                     return result
 
             # 13. 获取 Workspace ID
             self._log("13. 获取 Workspace ID...")
             workspace_id = self._get_workspace_id()
-            if not workspace_id:
-                result.error_message = "获取 Workspace ID 失败"
-                return result
+            callback_url = None
+            if workspace_id:
+                result.workspace_id = workspace_id
 
-            result.workspace_id = workspace_id
+                # 14. 选择 Workspace
+                self._log("14. 选择 Workspace...")
+                continue_url = self._select_workspace(workspace_id)
+                if not continue_url:
+                    result.error_message = "选择 Workspace 失败"
+                    return result
 
-            # 14. 选择 Workspace
-            self._log("14. 选择 Workspace...")
-            continue_url = self._select_workspace(workspace_id)
-            if not continue_url:
-                result.error_message = "选择 Workspace 失败"
-                return result
+                # 15. 跟随重定向链
+                self._log("15. 跟随重定向链...")
+                callback_url = self._follow_redirects(continue_url)
+            else:
+                self._log("未获取到 Workspace ID，尝试直接继续 OAuth 流程", "warning")
+                self._log("14. 跳过 Workspace 选择...")
+                self._log("15. 直接跟随 OAuth 重定向链...")
+                callback_url = self._try_find_callback_url_without_workspace()
 
-            # 15. 跟随重定向链
-            self._log("15. 跟随重定向链...")
-            callback_url = self._follow_redirects(continue_url)
             if not callback_url:
-                result.error_message = "跟随重定向链失败"
+                result.error_message = "获取 OAuth 回调失败"
                 return result
 
             # 16. 处理 OAuth 回调
